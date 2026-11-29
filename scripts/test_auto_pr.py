@@ -16,6 +16,12 @@ class TestAutoPR(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     safe_repo_path(root, bad)
 
+            with self.assertRaises(ValueError):
+                safe_repo_path(root, ".github/workflows/ci.yml", allow_workflow_edits=False)
+
+            wf_ok = safe_repo_path(root, ".github/workflows/ci.yml", allow_workflow_edits=True)
+            self.assertEqual(wf_ok, (root / ".github/workflows/ci.yml").resolve())
+
     def test_extract_mentioned_files_exact_and_basename(self):
         tracked = ["src/auth.py", "src/utils/date.py", "tests/test_auth.py", "a/dup.py", "b/dup.py"]
         log = "Traceback in src/auth.py line 12 -> failed inside date.py and dup.py"
