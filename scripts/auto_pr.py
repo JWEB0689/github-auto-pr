@@ -29,7 +29,9 @@ def run(cmd: list[str], *, check: bool = True) -> str:
     return proc.stdout.strip()
 
 
-def safe_repo_path(repo_root: Path, rel_path: str) -> Path:
+def safe_repo_path(
+    repo_root: Path, rel_path: str, *, allow_workflow_edits: bool = True
+) -> Path:
     if not rel_path or rel_path.startswith("/") or rel_path.startswith("\\"):
         raise ValueError(f"Unsafe path: {rel_path!r}")
     root = repo_root.resolve()
@@ -39,6 +41,15 @@ def safe_repo_path(repo_root: Path, rel_path: str) -> Path:
     rel_parts = target.relative_to(root).parts
     if not rel_parts or rel_parts[0] == ".git":
         raise ValueError(f"Refusing to modify internal path: {rel_path!r}")
+    if (
+        not allow_workflow_edits
+        and len(rel_parts) >= 2
+        and rel_parts[0] == ".github"
+        and rel_parts[1] == "workflows"
+    ):
+        raise ValueError(
+            f"Refusing to modify workflow file {rel_path!r} without AUTO_PR_TOKEN"
+        )
     return target
 
 
@@ -89,10 +100,19 @@ def parse_llm_json(raw: str) -> dict:
     return data
 
 
-def apply_changes(repo_root: Path, changes: list[dict]) -> list[str]:
+def apply_changes(
+    repo_root: Path, changes: list[dict], *, allow_workflow_edits: bool = True
+) -> list[str]:
     written: list[str] = []
     # Validate all paths before writing anything so a bad entry leaves disk untouched.
-    targets = [(safe_repo_path(repo_root, c["path"]), c["content"], c["path"]) for c in changes]
+    targets = [
+        (
+            safe_repo_path(repo_root, c["path"], allow_workflow_edits=allow_workflow_edits),
+            c["content"],
+            c["path"],
+        )
+        for c in changes
+    ]
     for target, content, rel_path in targets:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
@@ -160,8 +180,20 @@ def fetch_context(
     )
 
 
-def call_llm(base_url: str, api_key: str, model: str, prompt: str) -> dict:
+def call_llm(
+    base_url: str,
+    api_key: str,
+    model: str,
+    prompt: str,
+    *,
+    allow_workflow_edits: bool = True,
+) -> dict:
     url = f"{base_url.rstrip('/')}/chat/completions"
+    wf_rule = (
+        ""
+        if allow_workflow_edits
+        else " Do NOT modify files under .github/workflows/ (if the only fix requires editing a workflow file, return an empty changes list)."
+    )
     # shortcut: replaces full file contents from LLM output; switch to unified diff patching for very large files
     payload = {
         "model": model,
@@ -175,7 +207,8 @@ def call_llm(base_url: str, api_key: str, model: str, prompt: str) -> dict:
                     "Return ONLY valid JSON with keys: "
                     '"summary" (short markdown explanation of the root cause and fix) and '
                     '"changes" (list of {"path": "relative/file/path", "content": "full updated file text"}). '
-                    "Make the smallest complete fix. If you cannot safely fix it, return an empty changes list."
+                    f"Make the smallest complete fix.{wf_rule} "
+                    "If you cannot safely fix it, return an empty changes list."
                 ),
             },
             {"role": "user", "content": prompt},
@@ -266,14 +299,23 @@ def main() -> int:
     base_url = os.environ.get("GEMINI_BASE_URL", DEFAULT_GEMINI_BASE_URL).strip()
     model = os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
     draft = os.environ.get("AUTO_PR_DRAFT", "true").lower() != "false"
+    allow_workflow_edits = os.environ.get("ALLOW_WORKFLOW_EDITS", "false").lower() == "true"
 
     branch, title, footer, context = fetch_context(event_name, issue_number, run_id)
     prompt = build_prompt(repo_root, context)
-    result = call_llm(base_url, api_key, model, prompt)
+    result = call_llm(
+        base_url, api_key, model, prompt, allow_workflow_edits=allow_workflow_edits
+    )
 
     changes = result.get("changes", [])
+    if not allow_workflow_edits:
+        kept = [c for c in changes if not c["path"].lstrip("./").startswith(".github/workflows/")]
+        if len(kept) != len(changes):
+            print("Skipping .github/workflows/* edits because AUTO_PR_TOKEN is not configured.")
+        changes = kept
+
     if not changes:
-        print("Model returned no changes; skipping PR creation.")
+        print("Model returned no applicable changes; skipping PR creation.")
         return 0
 
     summary = result.get("summary", "Automated fix generated from repository context.").strip()
@@ -281,7 +323,7 @@ def main() -> int:
         print(json.dumps({"branch": branch, "title": title, "summary": summary, "files": [c["path"] for c in changes]}, indent=2))
         return 0
 
-    written = apply_changes(repo_root, changes)
+    written = apply_changes(repo_root, changes, allow_workflow_edits=allow_workflow_edits)
     body = (
         f"## Summary\n{summary}\n\n"
         f"## Files Changed\n" + "\n".join(f"- `{p}`" for p in written) + f"\n\n{footer}\n\n"
