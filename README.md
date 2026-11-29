@@ -11,11 +11,12 @@ Drop-in GitHub Actions workflow and zero-dependency Python script that opens **d
 1. **Unzip** into the root of your repository so `.github/workflows/auto-pr.yml` and `scripts/auto_pr.py` are in place.
 2. **Allow Actions to open PRs:** In your repo, go to **Settings → Actions → General → Workflow permissions** and enable **Allow GitHub Actions to create and approve pull requests**.
 3. **Reuse your `GEMINI_API_KEY` secret:** The workflow reads `secrets.GEMINI_API_KEY` directly (matching `pr-agent`) and calls Google's [OpenAI-compatible Gemini endpoint](https://aistudio.google.com/docs/openai).
-4. **Optional overrides** (under **Settings → Secrets and variables → Actions → Variables**):
+4. **Optional `AUTO_PR_TOKEN` secret (to allow `.github/workflows/*` fixes):** GitHub's default `GITHUB_TOKEN` cannot push edits to workflow files. Add a fine-grained PAT as repository secret `AUTO_PR_TOKEN` with **Contents (Read & write)**, **Pull requests (Read & write)**, **Workflows (Read & write)**, **Issues (Read-only)**, and **Actions (Read-only)**. Without it, the script cleanly skips `.github/workflows/*` edits and still fixes regular code files.
+5. **Optional overrides** (under **Settings → Secrets and variables → Actions → Variables**):
    - `GEMINI_MODEL` — model ID (defaults to `gemini-2.5-flash`).
    - `GEMINI_BASE_URL` — defaults to `https://generativelanguage.googleapis.com/v1beta/openai`.
    - `AUTO_PR_DRAFT` — set to `false` to open ready-for-review PRs instead of drafts (defaults to `true`).
-5. **Set watched workflows:** In `.github/workflows/auto-pr.yml`, update `workflows: ["CI"]` to the exact `name:` values of the workflows you want auto-remediated.
+6. **Set watched workflows:** In `.github/workflows/auto-pr.yml`, update `workflows: ["CI"]` to the exact `name:` values of the workflows you want auto-remediated.
 
 ## Local Testing
 
