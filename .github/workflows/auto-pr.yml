@@ -14,7 +14,7 @@ on:
         required: false
         type: string
       workflow_run_id:
-        description: "Failed workflow run ID to fix (leave blank if fixing an issue)"
+        description: "Failed run to fix: database ID, run number (e.g. 3), or run URL (leave blank if fixing an issue)"
         required: false
         type: string
 
