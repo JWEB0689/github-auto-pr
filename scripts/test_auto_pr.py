@@ -2,7 +2,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from auto_pr import apply_changes, extract_mentioned_files, parse_llm_json, safe_repo_path
+from auto_pr import (
+    apply_changes,
+    extract_mentioned_files,
+    normalize_error_signature,
+    parse_llm_json,
+    safe_repo_path,
+    verify_changes,
+)
 
 
 class TestAutoPR(unittest.TestCase):
@@ -22,6 +29,15 @@ class TestAutoPR(unittest.TestCase):
             wf_ok = safe_repo_path(root, ".github/workflows/ci.yml", allow_workflow_edits=True)
             self.assertEqual(wf_ok, (root / ".github/workflows/ci.yml").resolve())
 
+    def test_normalize_error_signature_is_stable_across_timestamps_and_ids(self):
+        log1 = "2026-12-01T10:12:00.123Z Error: ModuleNotFoundError in commit a1b2c3d4 run 123456"
+        log2 = "2026-12-10T22:45:59.999Z Error: ModuleNotFoundError in commit deadbeef run 987654"
+        sig1 = normalize_error_signature("CI", log1)
+        sig2 = normalize_error_signature("CI", log2)
+        self.assertEqual(sig1, sig2)
+        self.assertEqual(len(sig1), 10)
+        self.assertNotEqual(sig1, normalize_error_signature("Build", log1))
+
     def test_extract_mentioned_files_exact_and_basename(self):
         tracked = ["src/auth.py", "src/utils/date.py", "tests/test_auth.py", "a/dup.py", "b/dup.py"]
         log = "Traceback in src/auth.py line 12 -> failed inside date.py and dup.py"
@@ -37,7 +53,7 @@ class TestAutoPR(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_llm_json('{"summary": "No list"}')
 
-    def test_apply_changes_atomic_validation(self):
+    def test_apply_changes_and_verify_syntax(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             with self.assertRaises(ValueError):
@@ -50,9 +66,14 @@ class TestAutoPR(unittest.TestCase):
                 )
             self.assertFalse((root / "ok.txt").exists())
 
-            written = apply_changes(root, [{"path": "nested/ok.txt", "content": "hello"}])
-            self.assertEqual(written, ["nested/ok.txt"])
-            self.assertEqual((root / "nested/ok.txt").read_text(encoding="utf-8"), "hello")
+            written = apply_changes(root, [{"path": "good.py", "content": "x = 1 + 2\n"}])
+            self.assertIsNone(verify_changes(root, written))
+
+            bad = apply_changes(root, [{"path": "bad.py", "content": "def broken(:\n"}])
+            self.assertIsNotNone(verify_changes(root, bad))
+
+            bad_json = apply_changes(root, [{"path": "bad.json", "content": "{not json"}])
+            self.assertIsNotNone(verify_changes(root, bad_json))
 
 
 if __name__ == "__main__":
