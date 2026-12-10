@@ -227,20 +227,92 @@ def mark_issue_label(issue_number: str, label: str) -> None:
     run(["gh", "issue", "edit", issue_number, "--add-label", label], check=False)
 
 
+def resolve_run_id(raw_id: str) -> str | None:
+    """Accept a run database ID, a run URL, or a per-workflow run number.
+
+    Manual dispatches kept passing the small run number shown in the UI
+    (e.g. "3" for Build run #3), which `gh run view` treats as a database
+    ID and 404s on. Resolve a small number to the failed run with that
+    run_number; return None (skip, no PR) when it cannot be resolved
+    unambiguously instead of crashing the workflow.
+    """
+    raw_id = raw_id.strip()
+    url_match = re.search(r"/actions/runs/(\d+)", raw_id)
+    if url_match:
+        return url_match.group(1)
+    if not raw_id.isdigit():
+        print(
+            f"::warning::WORKFLOW_RUN_ID {raw_id!r} is not a run ID, run "
+            "number, or run URL — skipping, no PR."
+        )
+        return None
+    if len(raw_id) >= 9:  # database IDs are long; run numbers are small
+        return raw_id
+    number = int(raw_id)
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip() or run(
+        ["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"],
+        check=False,
+    )
+    matches: list[dict] = []
+    for page in (1, 2, 3):
+        raw = run(
+            ["gh", "api", f"repos/{repo}/actions/runs?per_page=100&page={page}"],
+            check=False,
+        )
+        try:
+            runs = json.loads(raw).get("workflow_runs", []) if raw else []
+        except json.JSONDecodeError:
+            runs = []
+        matches += [
+            r
+            for r in runs
+            if r.get("run_number") == number and r.get("name") != "Auto PR"
+        ]
+        if len(runs) < 100:
+            break
+    failed = [r for r in matches if r.get("conclusion") == "failure"]
+    if len(failed) == 1:
+        resolved = str(failed[0]["id"])
+        print(
+            f"Resolved run number #{number} to failed run {resolved} "
+            f"({failed[0].get('name')})."
+        )
+        return resolved
+    if len(failed) > 1:
+        candidates = ", ".join(
+            f"{r.get('name')} #{number} = {r['id']}" for r in failed
+        )
+        print(
+            f"::warning::Run number #{number} matches multiple failed runs "
+            f"({candidates}) — re-dispatch with the full database ID. "
+            "Skipping, no PR."
+        )
+        return None
+    print(
+        f"::warning::No failed workflow run #{number} found in {repo} "
+        "— skipping, no PR. Pass the full database ID from the run URL "
+        "for older runs."
+    )
+    return None
+
+
 def fetch_context(
     event_name: str, issue_number: str, run_id: str, *, force_retry: bool = False
 ) -> tuple[str, str, str, str, str | None]:
     if issue_number:
-        raw = run(
-            [
-                "gh",
-                "issue",
-                "view",
-                issue_number,
-                "--json",
-                "number,title,body,labels,comments",
-            ]
-        )
+        try:
+            raw = run(
+                [
+                    "gh",
+                    "issue",
+                    "view",
+                    issue_number,
+                    "--json",
+                    "number,title,body,labels,comments",
+                ]
+            )
+        except RuntimeError as exc:
+            return "", "", "", "", f"::warning::Cannot read issue {issue_number!r} ({exc}) — skipping, no PR."
         issue = json.loads(raw)
         label_names = {l.get("name", "") for l in issue.get("labels", [])}
         if not force_retry and ({"auto-pr-attempted", "needs-human"} & label_names):
@@ -260,16 +332,23 @@ def fetch_context(
         return branch, title, footer, context, None
 
     if run_id:
-        raw = run(
-            [
-                "gh",
-                "run",
-                "view",
-                run_id,
-                "--json",
-                "databaseId,name,url,headBranch,headSha,conclusion",
-            ]
-        )
+        resolved = resolve_run_id(run_id)
+        if resolved is None:
+            return "", "", "", "", f"::warning::WORKFLOW_RUN_ID {run_id!r} could not be resolved to a failed run — skipping, no PR."
+        run_id = resolved
+        try:
+            raw = run(
+                [
+                    "gh",
+                    "run",
+                    "view",
+                    run_id,
+                    "--json",
+                    "databaseId,name,url,headBranch,headSha,conclusion",
+                ]
+            )
+        except RuntimeError as exc:
+            return "", "", "", "", f"::warning::Cannot read workflow run {run_id} ({exc}) — skipping, no PR."
         meta = json.loads(raw)
         failed_log = run(["gh", "run", "view", run_id, "--log-failed"], check=False)
         sig = normalize_error_signature(meta.get("name", ""), failed_log)
@@ -286,8 +365,9 @@ def fetch_context(
         footer = f"Addresses failed workflow run: {meta.get('url', run_id)} (signature `{sig}`)"
         return branch, title, footer, context, None
 
-    raise SystemExit(
-        f"No ISSUE_NUMBER or WORKFLOW_RUN_ID provided for event {event_name!r}."
+    return "", "", "", "", (
+        f"::warning::No ISSUE_NUMBER or WORKFLOW_RUN_ID provided for event "
+        f"{event_name!r} — skipping, no PR."
     )
 
 
