@@ -5,7 +5,12 @@ on:
     types: [opened, labeled]
   workflow_run:
     # GitHub Actions does not support wildcards here; list the exact workflow names to watch.
-    workflows: ["CI"]
+    # "Auto PR" itself is deliberately excluded (the job `if` below also skips it and
+    # any auto-pr/* branch) so a generated fix PR can never retrigger this workflow.
+    # NOTE: workflow_run triggers only fire from the workflow version on the default
+    # branch, so this list takes effect once merged to master. To watch a new
+    # workflow, add its exact `name:` here.
+    workflows: ["CI", "PR-Agent + Sign-off"]
     types: [completed]
   workflow_dispatch:
     inputs:

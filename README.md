@@ -16,12 +16,19 @@ Drop-in GitHub Actions workflow and zero-dependency Python script that opens **d
    - `GEMINI_MODEL` — model ID (defaults to `gemini-2.5-flash`).
    - `GEMINI_BASE_URL` — defaults to `https://generativelanguage.googleapis.com/v1beta/openai`.
    - `AUTO_PR_DRAFT` — set to `false` to open ready-for-review PRs instead of drafts (defaults to `true`).
-6. **Set watched workflows:** In `.github/workflows/auto-pr.yml`, update `workflows: ["CI"]` to the exact `name:` values of the workflows you want auto-remediated.
+6. **Watch workflows:** `.github/workflows/auto-pr.yml` already watches `CI` (`.github/workflows/ci.yml`, which runs the unit tests below) and `PR-Agent + Sign-off`. To watch another workflow, add its exact `name:` value to the `workflow_run.workflows` list there. `Auto PR` itself is excluded.
+
+## Monitoring Behavior
+
+- When a watched workflow **fails** on any branch, Auto PR checks out that branch, asks the model for a root-cause fix (with failed-job logs and previously rejected attempts for context), syntax/test-verifies the patch, and opens a **draft PR** describing the failure and the suggested fix. It never verifies or pushes a patch that fails verification.
+- **Loop prevention:** runs of `Auto PR` and failures on `auto-pr/*` branches are skipped, and a failure signature (workflow name + normalized first error line) dedupes repeat failures — the same error does not open a second PR.
+- **Default-branch caveat:** `workflow_run` triggers only fire from the workflow file version on the default branch, so watchlist changes take effect after they merge to `master`. Manual re-runs from the Actions tab (`workflow_dispatch` with a run database ID, run number, or run URL) work from any branch.
+- Set the `AUTO_PR_TEST_CMD` repository variable to a command that must pass before a fix PR is pushed (this repo sets it to the unit-test command below).
 
 ## Local Testing
 
 ```bash
-python3 -m unittest scripts/test_auto_pr.py
+python3 -m unittest discover -s scripts -p "test_*.py"
 ```
 
 To test against a real issue or failed run without pushing a branch (requires `gh` CLI authenticated and `GEMINI_API_KEY` set):
