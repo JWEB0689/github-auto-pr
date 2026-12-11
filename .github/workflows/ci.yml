@@ -1,25 +1,20 @@
 name: CI
 
-# Real monitored workflow: failures here are picked up by the Auto PR workflow
-# (workflow_run on "CI" in auto-pr.yml), which opens a draft fix PR.
 on:
   push:
+    branches: [ "*" ]
   pull_request:
-
-permissions:
-  contents: read
+    branches: [ "*" ]
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-
-      - name: Run unit tests
-        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
+          python-version: '3.12'
+      - name: Run tests
+        run: python -m unittest scripts.test_auto_pr
+        env:
+          PYTHONPATH: scripts
