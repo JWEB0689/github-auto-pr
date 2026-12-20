@@ -24,7 +24,7 @@ MAX_LOG_CHARS = 12_000
 MAX_FILE_CHARS = 4_000
 MAX_CONTEXT_FILES = 8
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 VOLATILE_RE = re.compile(
@@ -296,6 +296,17 @@ def resolve_run_id(raw_id: str) -> str | None:
     return None
 
 
+BOT_WORKFLOW_MARKERS = (
+    "pr-agent", "pr agent", "auto-fixer", "auto-pr", "auto pr",
+    "improve", "scheduled failure",
+)
+
+
+def is_bot_workflow(name: str) -> bool:
+    lowered = (name or "").lower()
+    return any(marker in lowered for marker in BOT_WORKFLOW_MARKERS)
+
+
 def fetch_context(
     event_name: str, issue_number: str, run_id: str, *, force_retry: bool = False
 ) -> tuple[str, str, str, str, str | None]:
@@ -350,6 +361,11 @@ def fetch_context(
         except RuntimeError as exc:
             return "", "", "", "", f"::warning::Cannot read workflow run {run_id} ({exc}) — skipping, no PR."
         meta = json.loads(raw)
+        if not force_retry and is_bot_workflow(meta.get("name", "")):
+            return "", "", "", "", (
+                f"::notice::'{meta.get('name')}' is a bot workflow — Auto-PR "
+                "skips it; the review/autofix loop owns it."
+            )
         failed_log = run(["gh", "run", "view", run_id, "--log-failed"], check=False)
         sig = normalize_error_signature(meta.get("name", ""), failed_log)
         if len(failed_log) > MAX_LOG_CHARS:
@@ -495,6 +511,17 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="Generate and print changes without pushing or opening a PR")
     args = parser.parse_args()
 
+    # Skip bot-workflow failures before requiring a model key, so the run
+    # ends green. Manual dispatch (force-retry) may still target one.
+    if os.environ.get("EVENT_NAME", "") != "workflow_dispatch" and is_bot_workflow(
+        os.environ.get("WORKFLOW_NAME", "")
+    ):
+        print(
+            f"::notice::'{os.environ['WORKFLOW_NAME']}' is a bot workflow — "
+            "Auto-PR skips it; the review/autofix loop owns it."
+        )
+        return 0
+
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         print("Error: GEMINI_API_KEY secret is not set.", file=sys.stderr)
@@ -503,10 +530,16 @@ def main() -> int:
     repo_root = Path.cwd()
     event_name = os.environ.get("EVENT_NAME", "workflow_dispatch")
     issue_number = os.environ.get("ISSUE_NUMBER", "").strip()
-    run_id = os.environ.get("WORKFLOW_RUN_ID", "").strip()
+    # reusable_auto_pr.yml passes RUN_ID; standalone callers pass WORKFLOW_RUN_ID.
+    run_id = (
+        os.environ.get("WORKFLOW_RUN_ID", "").strip()
+        or os.environ.get("RUN_ID", "").strip()
+    )
     base_url = os.environ.get("GEMINI_BASE_URL", DEFAULT_GEMINI_BASE_URL).strip()
     model = os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
-    draft = os.environ.get("AUTO_PR_DRAFT", "true").lower() != "false"
+    # Non-draft by default: fix PRs enter the unified Gemini Muse
+    # review -> autofix -> auto-merge loop immediately (drafts are skipped).
+    draft = os.environ.get("AUTO_PR_DRAFT", "false").lower() == "true"
     allow_workflow_edits = os.environ.get("ALLOW_WORKFLOW_EDITS", "false").lower() == "true"
     force_retry = (
         os.environ.get("FORCE_RETRY", "false").lower() == "true"
@@ -568,7 +601,9 @@ def main() -> int:
     body = (
         f"## Summary\n{summary}\n\n"
         f"## Files Changed\n" + "\n".join(f"- `{p}`" for p in written) + f"\n\n{footer}\n\n"
-        f"---\n*Generated automatically by Auto PR. Please review before merging.*"
+        f"---\n*Generated automatically by Auto PR. Gemini Muse reviews it, "
+        "auto-fix repairs findings/failing checks, and it auto-merges when green "
+        "(`/auto-merge off` opts out).*"
     )
     pr_url = open_or_update_pr(branch, title, body, draft)
     if pr_url and issue_number:

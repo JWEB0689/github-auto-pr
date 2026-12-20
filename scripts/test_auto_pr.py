@@ -5,6 +5,7 @@ from pathlib import Path
 from auto_pr import (
     apply_changes,
     extract_mentioned_files,
+    is_bot_workflow,
     normalize_error_signature,
     parse_llm_json,
     safe_repo_path,
@@ -74,6 +75,15 @@ class TestAutoPR(unittest.TestCase):
 
             bad_json = apply_changes(root, [{"path": "bad.json", "content": "{not json"}])
             self.assertIsNotNone(verify_changes(root, bad_json))
+
+
+    def test_is_bot_workflow(self):
+        self.assertTrue(is_bot_workflow("PR-Agent + Sign-off"))
+        self.assertTrue(is_bot_workflow("Auto-PR"))
+        self.assertTrue(is_bot_workflow("Repo-Wide Improve"))
+        self.assertTrue(is_bot_workflow("Auto-Fixer"))
+        self.assertFalse(is_bot_workflow("CI"))
+        self.assertFalse(is_bot_workflow("Build and Test"))
 
 
 if __name__ == "__main__":
