@@ -49,6 +49,7 @@ jobs:
       model: ${{ vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
     secrets:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      AUTO_PR_TOKEN: ${{ secrets.AUTO_PR_TOKEN }}
 
   fix-failure:
     if: >-
@@ -73,3 +74,4 @@ jobs:
       model: ${{ vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
     secrets:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      AUTO_PR_TOKEN: ${{ secrets.AUTO_PR_TOKEN }}
