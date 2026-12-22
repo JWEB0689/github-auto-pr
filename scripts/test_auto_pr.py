@@ -80,8 +80,11 @@ class TestAutoPR(unittest.TestCase):
     def test_is_bot_workflow(self):
         self.assertTrue(is_bot_workflow("PR-Agent + Sign-off"))
         self.assertTrue(is_bot_workflow("Auto-PR"))
+        self.assertTrue(is_bot_workflow("AUTO-PR"))
+        self.assertTrue(is_bot_workflow("Scheduled Failure Watcher"))
         self.assertTrue(is_bot_workflow("Repo-Wide Improve"))
         self.assertTrue(is_bot_workflow("Auto-Fixer"))
+        self.assertFalse(is_bot_workflow(""))
         self.assertFalse(is_bot_workflow("CI"))
         self.assertFalse(is_bot_workflow("Build and Test"))
 
