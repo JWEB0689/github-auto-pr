@@ -113,7 +113,6 @@ jobs:
         if: steps.guard.outputs.skip != 'true'
         uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.head_sha || '' }}
           fetch-depth: 0
           token: ${{ secrets.AUTO_PR_TOKEN || secrets.GITHUB_TOKEN }}
 
