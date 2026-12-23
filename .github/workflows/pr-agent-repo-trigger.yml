@@ -26,6 +26,7 @@ on:
     # __AUTO_MERGE_WORKFLOWS__ (deploy script injects this repo's CI names)
     workflows:
       - "CI"
+      - "CodeQL Advanced"
     types: [completed]
 
 permissions:

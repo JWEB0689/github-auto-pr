@@ -16,15 +16,23 @@ import py_compile
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 MAX_LOG_CHARS = 12_000
-MAX_FILE_CHARS = 4_000
-MAX_CONTEXT_FILES = 8
+MAX_FILE_CHARS = 60_000
+MAX_CONTEXT_FILES = 12
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+FALLBACK_MODELS = (
+    "gemini-3.8-flash",
+    "gemini-flash-lite-latest",
+)
+DEFAULT_GEMINI_MAX_OUTPUT = 8_192
+TRANSIENT_HTTP_CODES = {429, 500, 502, 503}
+DEFAULT_RETRY_DELAY = 5.0
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 VOLATILE_RE = re.compile(
@@ -114,11 +122,17 @@ def extract_mentioned_files(
 
 
 def parse_llm_json(raw: str) -> dict:
-    cleaned = raw.strip()
+    cleaned = (raw or "").strip()
     fence = re.match(r"^```(?:json)?\s*(.*?)\s*```$", cleaned, flags=re.DOTALL)
     if fence:
         cleaned = fence.group(1).strip()
-    data = json.loads(cleaned)
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        if start == -1:
+            raise
+        data, _ = json.JSONDecoder().raw_decode(cleaned, start)
     if not isinstance(data, dict) or not isinstance(data.get("changes"), list):
         raise ValueError("LLM response must be a JSON object with a 'changes' list")
     for item in data["changes"]:
@@ -148,6 +162,20 @@ def apply_changes(
         target.write_text(content, encoding="utf-8")
         written.append(rel_path)
     return written
+
+
+def rollback_changes(
+    repo_root: Path, written: list[str], existed_before: set[str]
+) -> None:
+    """Restore tracked files and delete newly created files after failed verification."""
+    root = repo_root.resolve()
+    for rel in written:
+        if rel in existed_before:
+            run(["git", "checkout", "--", rel], check=False)
+        else:
+            target = safe_repo_path(root, rel)
+            if target.exists() and target.is_file():
+                target.unlink()
 
 
 def verify_changes(repo_root: Path, written: list[str], test_cmd: str = "") -> str | None:
@@ -366,7 +394,10 @@ def fetch_context(
                 f"::notice::'{meta.get('name')}' is a bot workflow — Auto-PR "
                 "skips it; the review/autofix loop owns it."
             )
-        failed_log = run(["gh", "run", "view", run_id, "--log-failed"], check=False)
+        failed_log = (
+            run(["gh", "run", "view", run_id, "--log-failed"], check=False)
+            or os.environ.get("FAILURE_LOGS", "").strip()
+        )
         sig = normalize_error_signature(meta.get("name", ""), failed_log)
         if len(failed_log) > MAX_LOG_CHARS:
             failed_log = "...[truncated]...\n" + failed_log[-MAX_LOG_CHARS:]
@@ -387,40 +418,175 @@ def fetch_context(
     )
 
 
-def call_llm(
-    base_url: str,
-    api_key: str,
-    model: str,
-    prompt: str,
+def resolve_model_candidates(
+    model: str, fallback_models: tuple[str, ...] | list[str] | None = None
+) -> list[str]:
+    """Return ordered, deduplicated Gemini model candidates matching Gemini Muse."""
+    primary = (model or DEFAULT_GEMINI_MODEL).strip().removeprefix("gemini/")
+    if not primary:
+        primary = DEFAULT_GEMINI_MODEL
+    if fallback_models is None:
+        env_fallbacks = os.environ.get("GEMINI_FALLBACK_MODELS", "").strip()
+        if env_fallbacks:
+            fallbacks = [
+                m.strip().removeprefix("gemini/")
+                for m in env_fallbacks.split(",")
+                if m.strip()
+            ]
+        else:
+            fallbacks = list(FALLBACK_MODELS)
+    else:
+        fallbacks = [
+            m.strip().removeprefix("gemini/") for m in fallback_models if m.strip()
+        ]
+    candidates: list[str] = [primary]
+    for candidate in fallbacks:
+        if candidate not in candidates:
+            candidates.append(candidate)
+    return candidates
+
+
+def call_manifest(
+    system_prompt: str,
+    user_prompt: str,
     *,
-    allow_workflow_edits: bool = True,
-) -> dict:
-    url = f"{base_url.rstrip('/')}/chat/completions"
+    max_tokens: int = DEFAULT_GEMINI_MAX_OUTPUT,
+    manifest_url: str | None = None,
+    manifest_key: str | None = None,
+) -> str | None:
+    """Route through the self-hosted Manifest LLM router when configured.
+
+    Matches Gemini Muse (qodo_review.py / autofix.py): returns response text,
+    or None to fall back to direct Gemini on outage, error banner, or missing config.
+    """
+    url = (
+        manifest_url
+        if manifest_url is not None
+        else os.environ.get("MANIFEST_AGENT_URL", "")
+    ).strip().rstrip("/")
+    key = (
+        manifest_key
+        if manifest_key is not None
+        else os.environ.get("MANIFEST_AGENT_KEY", "")
+    ).strip()
+    if not url or not key:
+        return None
+    body = {
+        "model": "auto",
+        "temperature": 0.1,
+        "max_tokens": max_tokens,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    req = urllib.request.Request(
+        f"{url}/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {key}",
+            "User-Agent": "github-auto-pr/2.1",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        text = data["choices"][0]["message"]["content"].strip()
+        if text.startswith("[🦚 Manifest"):
+            print(f"Manifest error response: {text[:200]}", file=sys.stderr)
+            return None
+        return text
+    except Exception as exc:
+        print(
+            f"Manifest route failed ({exc}); falling back to direct Gemini",
+            file=sys.stderr,
+        )
+        return None
+
+
+def _build_system_prompt(*, allow_workflow_edits: bool) -> str:
     wf_rule = (
         ""
         if allow_workflow_edits
         else " Do NOT modify files under .github/workflows/ (if the only fix requires editing a workflow file, return an empty changes list)."
     )
+    return (
+        "You are an automated software engineer fixing a GitHub issue or CI failure. "
+        "Fix the root cause (not a superficial workaround), add or update a regression test if the repository has tests, "
+        "and do not repeat any previously rejected Auto-PR attempts listed in the prompt. "
+        "Return ONLY valid JSON with keys: "
+        '"summary" (short markdown explanation of the root cause, fix, and how it prevents recurrence) and '
+        '"changes" (list of {"path": "relative/file/path", "content": "full updated file text"}). '
+        f"Make the smallest complete fix.{wf_rule} "
+        "Never return partial file contents for files marked as truncated. "
+        "If you cannot safely fix it, return an empty changes list."
+    )
+
+
+def _request_gemini_native(
+    api_key: str,
+    candidate: str,
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    service_tier: str = "",
+    max_output_tokens: int = DEFAULT_GEMINI_MAX_OUTPUT,
+) -> str:
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{candidate}:generateContent"
+    )
+    payload: dict = {
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "generationConfig": {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+            "maxOutputTokens": max_output_tokens,
+        },
+    }
+    if service_tier:
+        payload["serviceTier"] = service_tier
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+            "User-Agent": "github-auto-pr/2.1",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=90) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+    if not parts or "text" not in parts[0]:
+        raise ValueError(f"Empty Gemini response from {candidate}")
+    return parts[0]["text"]
+
+
+def _request_openai_compat(
+    base_url: str,
+    api_key: str,
+    candidate: str,
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    max_output_tokens: int = DEFAULT_GEMINI_MAX_OUTPUT,
+) -> str:
+    url = f"{base_url.rstrip('/')}/chat/completions"
     # shortcut: replaces full file contents from LLM output; switch to unified diff patching for very large files
     payload = {
-        "model": model,
+        "model": candidate,
         "temperature": 0.1,
+        "max_tokens": max_output_tokens,
         "response_format": {"type": "json_object"},
         "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "You are an automated software engineer fixing a GitHub issue or CI failure. "
-                    "Fix the root cause (not a superficial workaround), add or update a regression test if the repository has tests, "
-                    "and do not repeat any previously rejected Auto-PR attempts listed in the prompt. "
-                    "Return ONLY valid JSON with keys: "
-                    '"summary" (short markdown explanation of the root cause, fix, and how it prevents recurrence) and '
-                    '"changes" (list of {"path": "relative/file/path", "content": "full updated file text"}). '
-                    f"Make the smallest complete fix.{wf_rule} "
-                    "If you cannot safely fix it, return an empty changes list."
-                ),
-            },
-            {"role": "user", "content": prompt},
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
         ],
     }
     req = urllib.request.Request(
@@ -429,18 +595,108 @@ def call_llm(
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
-            "User-Agent": "github-auto-pr/2.0",
+            "User-Agent": "github-auto-pr/2.1",
         },
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(req, timeout=90) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"LLM API error {exc.code}: {detail[:500]}") from exc
-    content = body["choices"][0]["message"]["content"]
-    return parse_llm_json(content)
+    with urllib.request.urlopen(req, timeout=90) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    return body["choices"][0]["message"]["content"]
+
+
+def call_llm(
+    base_url: str,
+    api_key: str,
+    model: str,
+    prompt: str,
+    *,
+    allow_workflow_edits: bool = True,
+    service_tier: str = "",
+    max_output_tokens: int = DEFAULT_GEMINI_MAX_OUTPUT,
+    fallback_models: tuple[str, ...] | list[str] | None = None,
+    retry_delay: float = DEFAULT_RETRY_DELAY,
+    manifest_url: str | None = None,
+    manifest_key: str | None = None,
+) -> dict:
+    """Invoke LLM with Gemini Muse parity: Manifest primary, direct Gemini fallback,
+    transient HTTP retries, and automatic model fallback chain."""
+    system_prompt = _build_system_prompt(allow_workflow_edits=allow_workflow_edits)
+
+    routed = call_manifest(
+        system_prompt,
+        prompt,
+        max_tokens=max_output_tokens,
+        manifest_url=manifest_url,
+        manifest_key=manifest_key,
+    )
+    if routed:
+        try:
+            return parse_llm_json(routed)
+        except Exception as exc:
+            print(
+                f"Manifest returned invalid JSON ({exc}); falling back to direct Gemini",
+                file=sys.stderr,
+            )
+
+    if not (api_key or "").strip():
+        raise RuntimeError(
+            "LLM call failed: Manifest router did not return a valid fix and GEMINI_API_KEY is not set."
+        )
+
+    cleaned_base = (base_url or "").strip().rstrip("/")
+    use_custom_openai = bool(
+        cleaned_base and cleaned_base != DEFAULT_GEMINI_BASE_URL.rstrip("/")
+    )
+    candidates = resolve_model_candidates(model, fallback_models)
+    last_error = "no attempts executed"
+
+    for candidate in candidates:
+        for attempt in range(2):
+            try:
+                if use_custom_openai:
+                    raw = _request_openai_compat(
+                        cleaned_base,
+                        api_key,
+                        candidate,
+                        system_prompt,
+                        prompt,
+                        max_output_tokens=max_output_tokens,
+                    )
+                else:
+                    raw = _request_gemini_native(
+                        api_key,
+                        candidate,
+                        system_prompt,
+                        prompt,
+                        service_tier=service_tier,
+                        max_output_tokens=max_output_tokens,
+                    )
+                return parse_llm_json(raw)
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="replace")[:500]
+                last_error = f"HTTP {exc.code} on {candidate}: {detail}"
+                print(f"LLM API error {exc.code} on {candidate}: {detail[:300]}", file=sys.stderr)
+                if exc.code in TRANSIENT_HTTP_CODES and attempt == 0:
+                    if retry_delay > 0:
+                        time.sleep(retry_delay)
+                    continue
+                break
+            except (urllib.error.URLError, TimeoutError) as exc:
+                last_error = f"Network error on {candidate}: {exc}"
+                print(last_error, file=sys.stderr)
+                if attempt == 0:
+                    if retry_delay > 0:
+                        time.sleep(retry_delay)
+                    continue
+                break
+            except Exception as exc:
+                last_error = f"Parse/response error on {candidate}: {exc}"
+                print(last_error, file=sys.stderr)
+                break
+
+    raise RuntimeError(
+        f"All LLM models failed ({', '.join(candidates)}). Last error: {last_error}"
+    )
 
 
 def build_prompt(repo_root: Path, problem_context: str, rejected_context: str = "") -> str:
@@ -450,7 +706,14 @@ def build_prompt(repo_root: Path, problem_context: str, rejected_context: str = 
     for rel in mentioned:
         path = repo_root / rel
         if path.is_file():
-            text = path.read_text(encoding="utf-8", errors="replace")[:MAX_FILE_CHARS]
+            raw_text = path.read_text(encoding="utf-8", errors="replace")
+            if len(raw_text) > MAX_FILE_CHARS:
+                text = (
+                    raw_text[:MAX_FILE_CHARS]
+                    + "\n... [TRUNCATED — do not overwrite with partial contents] ..."
+                )
+            else:
+                text = raw_text
             snippets.append(f"### {rel}\n```\n{text}\n```")
 
     file_tree = "\n".join(tracked[:200])
@@ -468,13 +731,25 @@ def build_prompt(repo_root: Path, problem_context: str, rejected_context: str = 
     )
 
 
-def open_or_update_pr(branch: str, title: str, body: str, draft: bool) -> str:
+def open_or_update_pr(
+    branch: str,
+    title: str,
+    body: str,
+    draft: bool,
+    *,
+    written: list[str] | None = None,
+) -> str:
     run(["git", "config", "user.name", "github-actions[bot]"])
     run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"])
     run(["git", "checkout", "-B", branch])
-    run(["git", "add", "-A"])
+    if written:
+        run(["git", "add", "--", *written])
+        has_changes = bool(run(["git", "diff", "--cached", "--name-only"]))
+    else:
+        run(["git", "add", "-A"])
+        has_changes = bool(run(["git", "status", "--porcelain"]))
 
-    if not run(["git", "status", "--porcelain"]):
+    if not has_changes:
         print("No effective file changes after applying patch; skipping PR.")
         return ""
 
@@ -523,8 +798,13 @@ def main() -> int:
         return 0
 
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        print("Error: GEMINI_API_KEY secret is not set.", file=sys.stderr)
+    manifest_url = os.environ.get("MANIFEST_AGENT_URL", "").strip()
+    manifest_key = os.environ.get("MANIFEST_AGENT_KEY", "").strip()
+    if not api_key and not (manifest_url and manifest_key):
+        print(
+            "Error: set GEMINI_API_KEY (or MANIFEST_AGENT_URL + MANIFEST_AGENT_KEY).",
+            file=sys.stderr,
+        )
         return 1
 
     repo_root = Path.cwd()
@@ -535,16 +815,21 @@ def main() -> int:
         os.environ.get("WORKFLOW_RUN_ID", "").strip()
         or os.environ.get("RUN_ID", "").strip()
     )
-    base_url = os.environ.get("GEMINI_BASE_URL", DEFAULT_GEMINI_BASE_URL).strip()
+    base_url = os.environ.get("GEMINI_BASE_URL", "").strip()
     model = os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
+    service_tier = os.environ.get("GEMINI_SERVICE_TIER", "").strip()
+    max_output_tokens = int(
+        os.environ.get("GEMINI_MAX_OUTPUT", str(DEFAULT_GEMINI_MAX_OUTPUT))
+    )
     # Non-draft by default: fix PRs enter the unified Gemini Muse
     # review -> autofix -> auto-merge loop immediately (drafts are skipped).
     draft = os.environ.get("AUTO_PR_DRAFT", "false").lower() == "true"
     allow_workflow_edits = os.environ.get("ALLOW_WORKFLOW_EDITS", "false").lower() == "true"
-    force_retry = (
-        os.environ.get("FORCE_RETRY", "false").lower() == "true"
-        or event_name == "workflow_dispatch"
-    )
+    raw_force_retry = os.environ.get("FORCE_RETRY", "").strip().lower()
+    if raw_force_retry:
+        force_retry = raw_force_retry == "true"
+    else:
+        force_retry = event_name in ("workflow_dispatch", "issue_comment")
     test_cmd = os.environ.get("AUTO_PR_TEST_CMD", "").strip()
 
     branch, title, footer, context, skip_reason = fetch_context(
@@ -562,7 +847,13 @@ def main() -> int:
     rejected_context = fetch_rejected_attempts()
     prompt = build_prompt(repo_root, context, rejected_context)
     result = call_llm(
-        base_url, api_key, model, prompt, allow_workflow_edits=allow_workflow_edits
+        base_url,
+        api_key,
+        model,
+        prompt,
+        allow_workflow_edits=allow_workflow_edits,
+        service_tier=service_tier,
+        max_output_tokens=max_output_tokens,
     )
 
     changes = filter_changes(result.get("changes", []), allow_workflow_edits=allow_workflow_edits)
@@ -575,14 +866,21 @@ def main() -> int:
         print(json.dumps({"branch": branch, "title": title, "summary": summary, "files": [c["path"] for c in changes]}, indent=2))
         return 0
 
+    existed_before = {c["path"] for c in changes if (repo_root / c["path"]).exists()}
     written = apply_changes(repo_root, changes, allow_workflow_edits=allow_workflow_edits)
     verify_err = verify_changes(repo_root, written, test_cmd)
     if verify_err:
         print(f"Initial verification failed; requesting one self-correction:\n{verify_err}")
-        run(["git", "checkout", "--", "."], check=False)
+        rollback_changes(repo_root, written, existed_before)
         retry_prompt = f"{prompt}\n\n## Previous Patch Failed Verification\n{verify_err}\nFix the error and return corrected JSON."
         result = call_llm(
-            base_url, api_key, model, retry_prompt, allow_workflow_edits=allow_workflow_edits
+            base_url,
+            api_key,
+            model,
+            retry_prompt,
+            allow_workflow_edits=allow_workflow_edits,
+            service_tier=service_tier,
+            max_output_tokens=max_output_tokens,
         )
         changes = filter_changes(result.get("changes", []), allow_workflow_edits=allow_workflow_edits)
         if not changes:
@@ -590,11 +888,12 @@ def main() -> int:
             mark_issue_label(issue_number, "needs-human")
             return 0
         summary = result.get("summary", summary).strip()
+        existed_before = {c["path"] for c in changes if (repo_root / c["path"]).exists()}
         written = apply_changes(repo_root, changes, allow_workflow_edits=allow_workflow_edits)
         verify_err2 = verify_changes(repo_root, written, test_cmd)
         if verify_err2:
             print(f"Verification failed after self-correction; aborting PR:\n{verify_err2}")
-            run(["git", "checkout", "--", "."], check=False)
+            rollback_changes(repo_root, written, existed_before)
             mark_issue_label(issue_number, "needs-human")
             return 0
 
@@ -605,7 +904,7 @@ def main() -> int:
         "auto-fix repairs findings/failing checks, and it auto-merges when green "
         "(`/auto-merge off` opts out).*"
     )
-    pr_url = open_or_update_pr(branch, title, body, draft)
+    pr_url = open_or_update_pr(branch, title, body, draft, written=written)
     if pr_url and issue_number:
         mark_issue_label(issue_number, "auto-pr-attempted")
     return 0
