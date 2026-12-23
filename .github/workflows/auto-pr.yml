@@ -55,13 +55,14 @@ jobs:
         !github.event.issue.pull_request &&
         github.event.issue.state == 'open' &&
         github.event.sender.login == github.repository_owner &&
-        startsWith(github.event.comment.body, '/auto-pr')) ||
+        (github.event.comment.body == '/auto-pr' || startsWith(github.event.comment.body, '/auto-pr ') || startsWith(github.event.comment.body, '/auto-pr\n'))) ||
       (github.event_name == 'workflow_dispatch' && github.event.inputs.issue_number != '')
     uses: ./.github/workflows/reusable_auto_pr.yml
     with:
       mode: issue
       issue_number: "${{ github.event.issue.number || github.event.inputs.issue_number }}"
       model: ${{ vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
+      fallback_models: ${{ vars.GEMINI_FALLBACK_MODELS || '' }}
       service_tier: ${{ vars.GEMINI_SERVICE_TIER || '' }}
       test_cmd: ${{ vars.AUTO_PR_TEST_CMD || '' }}
       draft: ${{ vars.AUTO_PR_DRAFT || 'false' }}
@@ -94,6 +95,7 @@ jobs:
       head_sha: ${{ github.event.workflow_run.head_sha || '' }}
       run_url: ${{ github.event.workflow_run.html_url || '' }}
       model: ${{ vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
+      fallback_models: ${{ vars.GEMINI_FALLBACK_MODELS || '' }}
       service_tier: ${{ vars.GEMINI_SERVICE_TIER || '' }}
       test_cmd: ${{ vars.AUTO_PR_TEST_CMD || '' }}
       draft: ${{ vars.AUTO_PR_DRAFT || 'false' }}

@@ -210,16 +210,18 @@ class TestAutoPR(unittest.TestCase):
                 raise _http_error(req.full_url, 503, '{"error":{"code":503,"status":"UNAVAILABLE"}}')
             return _FakeHTTPResponse(ok_body)
 
-        with mock.patch.object(auto_pr, "call_manifest", return_value=None):
-            with mock.patch.object(auto_pr.urllib.request, "urlopen", side_effect=fake_urlopen):
-                res = call_llm(
-                    "",
-                    "test-api-key",
-                    "gemini-4-hydrogen",
-                    "fix failing test",
-                    service_tier="flex",
-                    retry_delay=0,
-                )
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GEMINI_FALLBACK_MODELS", None)
+            with mock.patch.object(auto_pr, "call_manifest", return_value=None):
+                with mock.patch.object(auto_pr.urllib.request, "urlopen", side_effect=fake_urlopen):
+                    res = call_llm(
+                        "",
+                        "test-api-key",
+                        "gemini-4-hydrogen",
+                        "fix failing test",
+                        service_tier="flex",
+                        retry_delay=0,
+                    )
 
         self.assertEqual(res["summary"], "recovered on fallback")
         # 2 attempts on gemini-4-hydrogen (initial + 1 retry on 503), then 1 success on gemini-3.8-flash
@@ -229,6 +231,28 @@ class TestAutoPR(unittest.TestCase):
         self.assertIn("gemini-3.8-flash:generateContent", calls[2][0])
         self.assertEqual(calls[2][1]["serviceTier"], "flex")
         self.assertEqual(calls[2][2]["x-goog-api-key"], "test-api-key")
+
+    def test_call_manifest_handles_malformed_url(self):
+        self.assertIsNone(
+            call_manifest("sys", "usr", manifest_url="not-a-valid-url", manifest_key="k")
+        )
+
+    def test_filter_changes_blocks_oversized_truncated_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            big = root / "big.py"
+            big.write_text("x" * (auto_pr.MAX_FILE_CHARS + 10), encoding="utf-8")
+            small = root / "small.py"
+            small.write_text("x = 1\n", encoding="utf-8")
+            kept = auto_pr.filter_changes(
+                [
+                    {"path": "big.py", "content": "truncated"},
+                    {"path": "small.py", "content": "x = 2\n"},
+                ],
+                allow_workflow_edits=True,
+                repo_root=root,
+            )
+            self.assertEqual([c["path"] for c in kept], ["small.py"])
 
     def test_call_llm_custom_base_url_uses_openai_compat_with_fallback(self):
         seen_models: list[str] = []

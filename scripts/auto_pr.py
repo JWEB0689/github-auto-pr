@@ -481,17 +481,17 @@ def call_manifest(
             {"role": "user", "content": user_prompt},
         ],
     }
-    req = urllib.request.Request(
-        f"{url}/chat/completions",
-        data=json.dumps(body).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {key}",
-            "User-Agent": "github-auto-pr/2.1",
-        },
-        method="POST",
-    )
     try:
+        req = urllib.request.Request(
+            f"{url}/chat/completions",
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {key}",
+                "User-Agent": "github-auto-pr/2.1",
+            },
+            method="POST",
+        )
         with urllib.request.urlopen(req, timeout=120) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         text = data["choices"][0]["message"]["content"].strip()
@@ -772,12 +772,41 @@ def open_or_update_pr(
     return pr_url
 
 
-def filter_changes(changes: list[dict], *, allow_workflow_edits: bool) -> list[dict]:
-    if allow_workflow_edits:
-        return changes
-    kept = [c for c in changes if not c["path"].lstrip("./").startswith(".github/workflows/")]
-    if len(kept) != len(changes):
-        print("Skipping .github/workflows/* edits because AUTO_PR_TOKEN is not configured.")
+def filter_changes(
+    changes: list[dict],
+    *,
+    allow_workflow_edits: bool,
+    repo_root: Path | None = None,
+) -> list[dict]:
+    kept = list(changes)
+    if not allow_workflow_edits:
+        non_wf = [
+            c for c in kept
+            if not c["path"].lstrip("./").startswith(".github/workflows/")
+        ]
+        if len(non_wf) != len(kept):
+            print("Skipping .github/workflows/* edits because AUTO_PR_TOKEN is not configured.")
+        kept = non_wf
+    if repo_root is not None:
+        safe: list[dict] = []
+        for c in kept:
+            try:
+                target = safe_repo_path(
+                    repo_root, c["path"], allow_workflow_edits=allow_workflow_edits
+                )
+            except ValueError:
+                safe.append(c)
+                continue
+            if target.is_file():
+                existing_len = len(target.read_text(encoding="utf-8", errors="replace"))
+                if existing_len > MAX_FILE_CHARS:
+                    print(
+                        f"Skipping {c['path']!r}: file exceeds {MAX_FILE_CHARS} chars "
+                        "and cannot be safely replaced from truncated prompt context."
+                    )
+                    continue
+            safe.append(c)
+        kept = safe
     return kept
 
 
@@ -856,7 +885,11 @@ def main() -> int:
         max_output_tokens=max_output_tokens,
     )
 
-    changes = filter_changes(result.get("changes", []), allow_workflow_edits=allow_workflow_edits)
+    changes = filter_changes(
+        result.get("changes", []),
+        allow_workflow_edits=allow_workflow_edits,
+        repo_root=repo_root,
+    )
     if not changes:
         print("Model returned no applicable changes; skipping PR creation.")
         return 0
@@ -882,7 +915,11 @@ def main() -> int:
             service_tier=service_tier,
             max_output_tokens=max_output_tokens,
         )
-        changes = filter_changes(result.get("changes", []), allow_workflow_edits=allow_workflow_edits)
+        changes = filter_changes(
+            result.get("changes", []),
+            allow_workflow_edits=allow_workflow_edits,
+            repo_root=repo_root,
+        )
         if not changes:
             print("Self-correction returned no changes; aborting PR.")
             mark_issue_label(issue_number, "needs-human")

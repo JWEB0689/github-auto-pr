@@ -16,6 +16,11 @@ on:
         type: string
         default: "gemini-4-hydrogen"
         description: "Primary Gemini model ID"
+      fallback_models:
+        type: string
+        required: false
+        default: ""
+        description: "Optional comma-separated fallback Gemini model IDs"
       service_tier:
         type: string
         required: false
@@ -125,6 +130,7 @@ jobs:
           MANIFEST_AGENT_URL: ${{ secrets.MANIFEST_AGENT_URL }}
           MANIFEST_AGENT_KEY: ${{ secrets.MANIFEST_AGENT_KEY }}
           GEMINI_MODEL: ${{ inputs.model }}
+          GEMINI_FALLBACK_MODELS: ${{ inputs.fallback_models }}
           GEMINI_SERVICE_TIER: ${{ inputs.service_tier }}
           GEMINI_BASE_URL: ${{ inputs.base_url }}
           AUTO_PR_TEST_CMD: ${{ inputs.test_cmd }}
