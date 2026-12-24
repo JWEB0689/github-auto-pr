@@ -1,17 +1,21 @@
 name: Auto PR
 
 # Thin caller stub matching Gemini Muse PR-Agent (pr-agent-repo-trigger.yml).
-# Delegates execution to the centralized reusable workflow in
-# JWEB0689/pr-agent-settings using the same tokens (GEMINI_API_KEY + GITHUB_TOKEN).
+# Delegates execution to the reusable Auto-PR workflow using the same tokens
+# (GEMINI_API_KEY + optional MANIFEST_AGENT_URL / MANIFEST_AGENT_KEY +
+# optional AUTO_PR_TOKEN for workflow edits and downstream CI/Muse triggers).
 # Bot workflows (PR-Agent, Auto-Fixer, Auto-PR, Improve) are excluded to avoid loops.
 
 on:
   issues:
     types: [opened, labeled]
+  issue_comment:
+    types: [created]
   workflow_run:
     # Real CI workflows only — never watch bot workflows here.
     workflows:
       - "CI"
+      - "CodeQL Advanced"
     types: [completed]
   workflow_dispatch:
     inputs:
@@ -20,9 +24,14 @@ on:
         required: false
         type: string
       workflow_run_id:
-        description: "Failed run database ID to fix (leave blank if fixing an issue)"
+        description: "Failed run database ID, run number, or URL (leave blank if fixing an issue)"
         required: false
         type: string
+      force_retry:
+        description: "Retry even if an earlier Auto PR attempt exists"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -41,14 +50,28 @@ jobs:
         (github.event.action == 'labeled' && (github.event.label.name == 'auto-pr' || github.event.label.name == 'autofix')) ||
         (github.event.action == 'opened' && (contains(github.event.issue.labels.*.name, 'auto-pr') || contains(github.event.issue.labels.*.name, 'autofix')))
       )) ||
+      (github.event_name == 'issue_comment' &&
+        github.event.action == 'created' &&
+        !github.event.issue.pull_request &&
+        github.event.issue.state == 'open' &&
+        github.event.sender.login == github.repository_owner &&
+        (github.event.comment.body == '/auto-pr' || startsWith(github.event.comment.body, '/auto-pr ') || startsWith(github.event.comment.body, '/auto-pr\n'))) ||
       (github.event_name == 'workflow_dispatch' && github.event.inputs.issue_number != '')
-    uses: JWEB0689/pr-agent-settings/.github/workflows/reusable_auto_pr.yml@main
+    uses: ./.github/workflows/reusable_auto_pr.yml
     with:
       mode: issue
-      issue_number: ${{ github.event.issue.number || github.event.inputs.issue_number }}
+      issue_number: "${{ github.event.issue.number || github.event.inputs.issue_number }}"
       model: ${{ vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
+      fallback_models: ${{ vars.GEMINI_FALLBACK_MODELS || '' }}
+      service_tier: ${{ vars.GEMINI_SERVICE_TIER || '' }}
+      test_cmd: ${{ vars.AUTO_PR_TEST_CMD || '' }}
+      draft: ${{ vars.AUTO_PR_DRAFT || 'false' }}
+      base_url: ${{ vars.GEMINI_BASE_URL || '' }}
+      force_retry: "${{ github.event_name == 'issue_comment' || (github.event_name == 'workflow_dispatch' && inputs.force_retry) }}"
     secrets:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      MANIFEST_AGENT_URL: ${{ secrets.MANIFEST_AGENT_URL }}
+      MANIFEST_AGENT_KEY: ${{ secrets.MANIFEST_AGENT_KEY }}
       AUTO_PR_TOKEN: ${{ secrets.AUTO_PR_TOKEN }}
 
   fix-failure:
@@ -64,14 +87,22 @@ jobs:
         !contains(github.event.workflow_run.name, 'PR Agent') &&
         !contains(github.event.workflow_run.name, 'Improve')) ||
       (github.event_name == 'workflow_dispatch' && github.event.inputs.workflow_run_id != '')
-    uses: JWEB0689/pr-agent-settings/.github/workflows/reusable_auto_pr.yml@main
+    uses: ./.github/workflows/reusable_auto_pr.yml
     with:
       mode: failure
-      run_id: ${{ github.event.workflow_run.id || github.event.inputs.workflow_run_id }}
+      run_id: "${{ github.event.workflow_run.id || github.event.inputs.workflow_run_id }}"
       workflow_name: ${{ github.event.workflow_run.name || '' }}
       head_sha: ${{ github.event.workflow_run.head_sha || '' }}
       run_url: ${{ github.event.workflow_run.html_url || '' }}
       model: ${{ vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
+      fallback_models: ${{ vars.GEMINI_FALLBACK_MODELS || '' }}
+      service_tier: ${{ vars.GEMINI_SERVICE_TIER || '' }}
+      test_cmd: ${{ vars.AUTO_PR_TEST_CMD || '' }}
+      draft: ${{ vars.AUTO_PR_DRAFT || 'false' }}
+      base_url: ${{ vars.GEMINI_BASE_URL || '' }}
+      force_retry: "${{ github.event_name == 'workflow_dispatch' && inputs.force_retry }}"
     secrets:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      MANIFEST_AGENT_URL: ${{ secrets.MANIFEST_AGENT_URL }}
+      MANIFEST_AGENT_KEY: ${{ secrets.MANIFEST_AGENT_KEY }}
       AUTO_PR_TOKEN: ${{ secrets.AUTO_PR_TOKEN }}
